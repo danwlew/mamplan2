@@ -1,946 +1,768 @@
-// App.tsx
-import React, { useState, useEffect } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  Calendar,
+  AlertTriangle,
+  CalendarDays,
+  CalendarCheck,
+  CalendarPlus,
+  Check,
   Clock,
+  Copy,
   Download,
+  Globe2,
+  Link2,
   Mail,
-  Repeat,
-  Share2,
   MapPin,
-  Users
+  Monitor,
+  Moon,
+  Paperclip,
+  Repeat,
+  RotateCcw,
+  Settings,
+  Share2,
+  Sun,
+  Upload,
+  Users,
+  X,
 } from 'lucide-react';
-import { createEvents } from 'ics';
-import { format, addMinutes, differenceInMinutes, isBefore } from 'date-fns';
-import timezones from './timezones';
-import {
-  parseTimeToMinutes,
-  isValidEmail,
-  getTimezoneOffsetInHours,
-  isIOSSafari
-} from './utils';
-import { translations, Language, TranslationKeys } from './translations';
-import SingleMonthCalendar from './SingleMonthCalendar';
-import RruleGraphic from './RruleGraphic';
-import CookieBanner from './CookieBanner';
+import { DRAFT_KEY } from './bootstrap';
+import MiniCalendar from './components/MiniCalendar';
+import RecurrenceEditor from './components/RecurrenceEditor';
+import SettingsDialog from './components/SettingsDialog';
+import { useAccent, usePersistentState, useTheme, type ThemePref } from './hooks';
+import { detectLanguage, LANGUAGES, locales, makeT, type Language, type TKey } from './i18n';
+import { emailsFromText, emptyDraft, isValid, parseAttendees, resolve, validate, type EventDraft, type Resolved } from './lib/event';
+import { buildIcs, icsFileName } from './lib/ics';
+import { googleCalendarUrl, newUid, outlookUrl, shareUrl } from './lib/links';
+import { isRecurring, occurrences } from './lib/recurrence';
+import { addDays, allTimeZones, formatOffset, isoDate, localTimeZone, offsetMinutes } from './lib/time';
 
-type Attendee = {
-  name?: string;
-  email: string;
-};
+const DURATIONS = [15, 30, 45, 60, 90, 120, 180, 240];
+const REMINDERS: (number | null)[] = [null, 0, 5, 10, 15, 30, 60, 120, 1440];
 
-export default function App() {
-  // --- STANY ---
-  const [darkMode, setDarkMode] = useState<boolean>(false);
-  const [language, setLanguage] = useState<Language>('pl');
-  const t = (key: TranslationKeys): string => translations[language][key];
+interface Toast {
+  id: number;
+  text: string;
+  tone: 'ok' | 'error';
+}
 
-  const [title, setTitle] = useState<string>('');
-  const [location, setLocation] = useState<string>('');
-  const [description, setDescription] = useState<string>('');
-  const [date, setDate] = useState<string>('');   // "YYYY-MM-DD"
-  const [time, setTime] = useState<string>('');   // "HH:MM"
-  const [endTime, setEndTime] = useState<string>(''); // "HH:MM"
-  const [duration, setDuration] = useState<string>('60');
-  const [useEndTime, setUseEndTime] = useState<boolean>(false);
+export default function App({ openedShared }: { openedShared: boolean }) {
+  const [language, setLanguage] = usePersistentState<Language>('mamplan.lang', detectLanguage);
+  const [theme, setTheme] = useTheme();
+  const [accent, setAccent] = useAccent();
+  const [weekStart, setWeekStart] = usePersistentState<0 | 1>('mamplan.weekStart', 1);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [draft, setDraft] = usePersistentState<EventDraft>(DRAFT_KEY, () => emptyDraft(localTimeZone()));
+  const [workHours, setWorkHours] = usePersistentState('mamplan.workHours', { enabled: false, start: '09:00', end: '17:00' });
+  const [sharedBanner, setSharedBanner] = useState(openedShared);
+  const [showErrors, setShowErrors] = useState(false);
+  const [attachmentInput, setAttachmentInput] = useState('');
+  const [attachmentError, setAttachmentError] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const toastSeq = useRef(0);
+  const uid = useId();
 
-  const [recurrence, setRecurrence] = useState<
-    'none' | 'daily' | 'weekly' | 'monthly' | 'yearly' | 'weekend' | 'workdays'
-  >('none');
+  const t = useMemo(() => makeT(language), [language]);
+  const locale = locales[language];
 
-  const [timeZone, setTimeZone] = useState<string>('Europe/Warsaw');
-  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const localOffset = getTimezoneOffsetInHours(localTz);
-  const selectedOffset = getTimezoneOffsetInHours(timeZone);
-  const diff = selectedOffset - localOffset;
-  const diffDisplay = `${diff >= 0 ? '+' : ''}${diff.toFixed(1)} h`;
-
-  const [contacts, setContacts] = useState<string>('');
-
-  // Zaawansowane
-  const [isAdvanced, setIsAdvanced] = useState<boolean>(false);
-  const [advancedRRule, setAdvancedRRule] = useState<string>('');
-  const [notificationTime, setNotificationTime] = useState<string>('5'); // w ICS
-  const [workStart, setWorkStart] = useState<string>('09:00');
-  const [workEnd, setWorkEnd] = useState<string>('17:00');
-  const [ignoreWorkHours, setIgnoreWorkHours] = useState<boolean>(false);
-
-  // Publiczne / Prywatne
-  const [meetingClass, setMeetingClass] = useState<'public' | 'private'>('public');
-
-  // Załączniki
-  const [attachmentUrl, setAttachmentUrl] = useState<string>('');
-  const [attachments, setAttachments] = useState<string[]>([]);
-
-  // Błędy
-  const [errors, setErrors] = useState<string[]>([]);
-
-  // Czy iOS Safari
-  const [isIOS, setIsIOS] = useState<boolean>(false);
-
-  // Czas bieżący do wyświetlania
-  const [currentTime, setCurrentTime] = useState<Date>(new Date());
   useEffect(() => {
-    const interval = setInterval(() => setCurrentTime(new Date()), 1000);
-    return () => clearInterval(interval);
+    document.documentElement.lang = language;
+  }, [language]);
+
+  const set = <K extends keyof EventDraft>(key: K, value: EventDraft[K]) => setDraft((d) => ({ ...d, [key]: value }));
+
+  const validation = validate(draft, { workHours: workHours.enabled ? workHours : null });
+  const resolved = resolve(draft);
+  const err = (field: keyof typeof validation.errors) =>
+    showErrors && validation.errors[field] ? t(validation.errors[field]!, { list: validation.invalidEmails.join(', ') }) : null;
+
+  const zones = useMemo(() => {
+    const now = new Date();
+    return allTimeZones().map((z) => ({ value: z, label: `${z.replace(/_/g, ' ')} (${formatOffset(offsetMinutes(z, now))})` }));
   }, []);
 
-  // Wykrywanie iOS Safari
-  useEffect(() => {
-    if (isIOSSafari()) {
-      setIsIOS(true);
-    }
-  }, []);
+  const occ = useMemo(() => occurrences(draft.date, draft.recurrence, 6), [draft.date, draft.recurrence]);
+  const marked = useMemo(
+    () => new Set((occ ?? []).map((d) => isoDate(d.year, d.month, d.day))),
+    [occ]
+  );
 
-  // --- DODATKOWA OPCJA: Alternatywna nazwa pliku ICS ---
-  const [alternativeFileName, setAlternativeFileName] = useState<boolean>(false);
+  const weekdayLabels = useMemo(() => {
+    const f = new Intl.DateTimeFormat(locale, { weekday: 'short', timeZone: 'UTC' });
+    return Array.from({ length: 7 }, (_, i) => f.format(new Date(Date.UTC(2024, 0, 1 + i)))); // 2024-01-01 is a Monday
+  }, [locale]);
 
-  // --- FUNKCJE ---
-
-  function parseContacts() {
-    const emailsArr: string[] = [];
-    const attendeesArr: Attendee[] = [];
-
-    if (!contacts.trim()) {
-      return { emails: emailsArr, attendees: attendeesArr };
-    }
-
-    const contactList = contacts.split(',').map((c) => c.trim());
-    contactList.forEach((c) => {
-      const parts = c.split(' ');
-      const maybeEmail = parts[parts.length - 1];
-      if (maybeEmail.includes('@')) {
-        const email = maybeEmail;
-        const name = parts.slice(0, parts.length - 1).join(' ');
-        emailsArr.push(email);
-        attendeesArr.push({ name: name || '', email });
-      } else {
-        emailsArr.push(c);
-        attendeesArr.push({ name: '', email: c });
-      }
-    });
-
-    return { emails: emailsArr, attendees: attendeesArr };
+  function toast(text: string, tone: Toast['tone'] = 'ok') {
+    const id = ++toastSeq.current;
+    setToasts((ts) => [...ts, { id, text, tone }]);
+    setTimeout(() => setToasts((ts) => ts.filter((x) => x.id !== id)), 3500);
   }
 
-  function validateData(): boolean {
-    const newErrors: string[] = [];
-
-    if (!title.trim()) {
-      newErrors.push(
-        language === 'pl' ? 'Tytuł nie może być pusty.' : 'Title cannot be empty.'
-      );
-    }
-    if (!date) {
-      newErrors.push(
-        language === 'pl' ? 'Data nie może być pusta.' : 'Date cannot be empty.'
-      );
-    }
-    if (!time) {
-      newErrors.push(
-        language === 'pl'
-          ? 'Godzina rozpoczęcia nie może być pusta.'
-          : 'Start time cannot be empty.'
-      );
-    }
-
-    if (date && time) {
-      const startDateTime = new Date(`${date}T${time}`);
-      if (isBefore(startDateTime, new Date())) {
-        newErrors.push(
-          language === 'pl'
-            ? 'Data/godzina nie może być w przeszłości.'
-            : 'Date/time cannot be in the past.'
-        );
-      }
-    }
-
-    if (isAdvanced && !ignoreWorkHours && time) {
-      const eventStartMin = parseTimeToMinutes(time);
-      const workStartMin = parseTimeToMinutes(workStart);
-      const workEndMin = parseTimeToMinutes(workEnd);
-
-      if (eventStartMin < workStartMin || eventStartMin >= workEndMin) {
-        newErrors.push(
-          language === 'pl'
-            ? translations['pl'].outOfOffice
-            : translations['en'].eventOutsideHours
-        );
-      }
-    }
-
-    if (contacts.trim()) {
-      const contactList = contacts.split(',').map((c) => c.trim());
-      contactList.forEach((c) => {
-        if (!c.includes('@')) {
-          newErrors.push(
-            language === 'pl'
-              ? `Niepoprawny format adresu: "${c}"`
-              : `Invalid email format: "${c}"`
-          );
-        }
-      });
-    }
-
-    setErrors(newErrors);
-    return newErrors.length === 0;
+  /** Returns the resolved event, or shows errors and focuses the first bad field. */
+  function guard(): Resolved | null {
+    if (isValid(validation) && resolved) return resolved;
+    setShowErrors(true);
+    toast(t('fixErrors'), 'error');
+    const order = ['title', 'date', 'time', 'end', 'attendees'] as const;
+    const first = order.find((f) => validation.errors[f]);
+    if (first) document.getElementById(`f-${first}`)?.focus();
+    return null;
   }
 
-  // Import CSV
-  function handleImportCSV(e: React.ChangeEvent<HTMLInputElement>) {
+  // --- Actions ---------------------------------------------------------------
+
+  function icsFor(r: Resolved) {
+    return buildIcs(draft, r, { uid: newUid(), reminderText: draft.title.trim() });
+  }
+
+  function downloadIcs() {
+    const r = guard();
+    if (!r) return;
+    const name = icsFileName(draft);
+    const blob = new Blob([icsFor(r)], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(t('downloaded', { file: name }));
+  }
+
+  function open(url: string) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  async function copyLink() {
+    if (!guard()) return;
+    await navigator.clipboard.writeText(shareUrl(draft, location.origin));
+    toast(t('linkCopied'));
+  }
+
+  function whenText(r: Resolved): string {
+    if (r.allDay) {
+      const f = new Intl.DateTimeFormat(locale, { dateStyle: 'full', timeZone: 'UTC' });
+      const s = new Date(Date.UTC(r.startDate.year, r.startDate.month - 1, r.startDate.day));
+      if (r.days === 1) return f.format(s);
+      const last = addDays(r.endDateExclusive.year, r.endDateExclusive.month, r.endDateExclusive.day, -1);
+      return f.formatRange(s, new Date(Date.UTC(last.year, last.month - 1, last.day)));
+    }
+    const f = new Intl.DateTimeFormat(locale, { dateStyle: 'full', timeStyle: 'short', timeZone: draft.timeZone });
+    return `${f.formatRange(r.start, r.end)} (${draft.timeZone.replace(/_/g, ' ')})`;
+  }
+
+  function emailInvite() {
+    const r = guard();
+    if (!r) return;
+    const emails = parseAttendees(draft.attendees).valid.map((a) => a.email);
+    const body = [
+      t('mailIntro'),
+      '',
+      draft.title.trim(),
+      `${t('mailWhen')}: ${whenText(r)}`,
+      draft.location.trim() ? `${t('mailWhere')}: ${draft.location.trim()}` : '',
+      draft.description.trim() ? `\n${draft.description.trim()}` : '',
+      '',
+      `${t('mailAdd')}:`,
+      shareUrl(draft, location.origin),
+    ]
+      .filter((l, i, arr) => l !== '' || arr[i - 1] !== '')
+      .join('\n');
+    window.location.assign(`mailto:${emails.map(encodeURIComponent).join(',')}?subject=${encodeURIComponent(draft.title.trim())}&body=${encodeURIComponent(body)}`);
+  }
+
+  async function systemShare() {
+    const r = guard();
+    if (!r) return;
+    const url = shareUrl(draft, location.origin);
+    const file = new File([icsFor(r)], icsFileName(draft), { type: 'text/calendar' });
+    const base = { title: draft.title.trim(), text: `${draft.title.trim()} â€“ ${whenText(r)}` };
+    try {
+      if (navigator.canShare?.({ files: [file] })) await navigator.share({ ...base, files: [file] });
+      else await navigator.share({ ...base, url });
+    } catch (e) {
+      if ((e as DOMException).name !== 'AbortError') await copyLink();
+    }
+  }
+
+  function importCsv(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const text = ev.target?.result;
-      if (!text || typeof text !== 'string') return;
-
-      const lines = text.split('\n');
-      const validEmails: string[] = [];
-      for (const line of lines) {
-        const candidate = line.trim();
-        if (isValidEmail(candidate)) {
-          validEmails.push(candidate);
-        }
-      }
-
-      let existing = contacts.trim();
-      if (existing) existing += ', ';
-      existing += validEmails.join(', ');
-      setContacts(existing);
-
-      alert(
-        language === 'pl'
-          ? `Zaimportowano ${validEmails.length} adresów e-mail z pliku CSV.`
-          : `Imported ${validEmails.length} email addresses from CSV file.`
-      );
-    };
-    reader.readAsText(file);
-  }
-
-  // Generowanie ICS
-  function handleGenerateICS() {
-    if (!validateData()) return;
-
-    const [year, month, day] = date.split('-').map(Number);
-    const [hours, minutes] = time.split(':').map(Number);
-
-    let eventDuration = parseInt(duration, 10) || 60;
-    if (useEndTime && endTime) {
-      eventDuration = differenceInMinutes(
-        new Date(`${date}T${endTime}`),
-        new Date(`${date}T${time}`)
-      );
-    }
-
-    const startDateTime = new Date(`${date}T${time}`);
-    const { attendees } = parseContacts();
-
-    // alarm do ICS (web notifications usunięte)
-    const alarms = isAdvanced
-      ? [
-          {
-            action: 'display',
-            description:
-              language === 'pl'
-                ? `Powiadomienie: ${title}`
-                : `Event reminder: ${title}`,
-            trigger: { minutes: parseInt(notificationTime, 10), before: true }
-          }
-        ]
-      : [];
-
-    const attachObj = attachments.map((url) => ({ uri: url }));
-    const icsClass = meetingClass === 'private' ? 'PRIVATE' : 'PUBLIC';
-
-    let rrule: string | undefined;
-    if (isAdvanced && advancedRRule.trim()) {
-      rrule = advancedRRule.trim();
-    } else {
-      switch (recurrence) {
-        case 'daily':
-          rrule = 'FREQ=DAILY';
-          break;
-        case 'weekly':
-          rrule = 'FREQ=WEEKLY';
-          break;
-        case 'monthly':
-          rrule = 'FREQ=MONTHLY';
-          break;
-        case 'yearly':
-          rrule = 'FREQ=YEARLY';
-          break;
-        case 'weekend':
-          rrule = 'FREQ=WEEKLY;BYDAY=SA,SU';
-          break;
-        case 'workdays':
-          rrule = 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
-          break;
-        default:
-          rrule = undefined;
-      }
-    }
-
-    createEvents(
-      [
-        {
-          start: [year, month, day, hours, minutes],
-          duration: { minutes: eventDuration },
-          title,
-          description,
-          location,
-          attendees,
-          alarms,
-          attachments: attachObj,
-          recurrenceRule: rrule,
-          startOutputType: 'local',
-          class: icsClass
-        }
-      ],
-      (error: Error | null, value: string | undefined) => {
-        if (error) {
-          console.error(error);
-          alert(error.message);
-          return;
-        }
-        if (!value) return;
-
-        // Nazwa pliku
-        let fileName = 'plan-event.ics';
-        if (alternativeFileName) {
-          // meeting20250117-1300.ics
-          const customDateString = format(startDateTime, 'yyyyMMdd-HHmm');
-          fileName = `meeting${customDateString}.ics`;
-        }
-
-        const blob = new Blob([value], { type: 'text/calendar' });
-        const url = URL.createObjectURL(blob);
-
-        // iOS Safari – ostrzeżenie
-        if (isIOS) {
-          alert(
-            language === 'pl'
-              ? 'Na Safari w iOS może być konieczne ręczne otwarcie pliku ICS w aplikacji Kalendarz.'
-              : 'On iOS Safari, you may need to manually open the ICS file in the Calendar app.'
-          );
-        }
-
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = fileName;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
-      }
-    );
-  }
-
-  // Dodanie do Google
-  function handleAddToGoogle() {
-    if (!validateData()) return;
-
-    const dateTimeStr = `${date}T${time}:00`;
-    let eventDuration = parseInt(duration, 10);
-    if (useEndTime && endTime) {
-      eventDuration = differenceInMinutes(
-        new Date(`${date}T${endTime}`),
-        new Date(`${date}T${time}`)
-      );
-    }
-    const endDateTime = new Date(dateTimeStr);
-    endDateTime.setMinutes(endDateTime.getMinutes() + eventDuration);
-
-    const googleUrl = new URL('https://calendar.google.com/calendar/render');
-    googleUrl.searchParams.append('action', 'TEMPLATE');
-    googleUrl.searchParams.append('text', title);
-
-    let googleDetails = description;
-    if (meetingClass === 'private') {
-      googleDetails = `[PRIVATE] ${googleDetails}`;
-    }
-    googleUrl.searchParams.append('details', googleDetails);
-    if (location) {
-      googleUrl.searchParams.append('location', location);
-    }
-    googleUrl.searchParams.append('ctz', timeZone);
-
-    const startStr = dateTimeStr.replace(/[-:]/g, '');
-    const endStr = format(endDateTime, "yyyyMMdd'T'HHmmss");
-    googleUrl.searchParams.append('dates', `${startStr}/${endStr}`);
-
-    let rrule = '';
-    if (isAdvanced && advancedRRule.trim()) {
-      rrule = `RRULE:${advancedRRule.trim()}`;
-    } else {
-      switch (recurrence) {
-        case 'daily':
-          rrule = 'RRULE:FREQ=DAILY';
-          break;
-        case 'weekly':
-          rrule = 'RRULE:FREQ=WEEKLY';
-          break;
-        case 'monthly':
-          rrule = 'RRULE:FREQ=MONTHLY';
-          break;
-        case 'yearly':
-          rrule = 'RRULE:FREQ=YEARLY';
-          break;
-        case 'weekend':
-          rrule = 'RRULE:FREQ=WEEKLY;BYDAY=SA,SU';
-          break;
-        case 'workdays':
-          rrule = 'RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR';
-          break;
-        default:
-          rrule = '';
-      }
-    }
-    if (rrule) {
-      googleUrl.searchParams.append('recur', rrule);
-    }
-
-    const { emails } = parseContacts();
-    emails.forEach((email) => {
-      googleUrl.searchParams.append('add', email);
+    file.text().then((text) => {
+      const found = emailsFromText(text);
+      const existing = new Set(parseAttendees(draft.attendees).valid.map((a) => a.email.toLowerCase()));
+      const fresh = found.filter((x) => !existing.has(x.toLowerCase()));
+      set('attendees', [draft.attendees.trim(), ...fresh].filter(Boolean).join(', '));
+      toast(t('imported', { n: fresh.length }));
     });
-
-    window.open(googleUrl.toString(), '_blank');
   }
 
-  // Mailto
-  function handleShareViaEmail() {
-    if (!validateData()) return;
-
-    const dateTimeStr = `${date}T${time}:00`;
-    let eventDuration = parseInt(duration, 10);
-    if (useEndTime && endTime) {
-      eventDuration = differenceInMinutes(
-        new Date(`${date}T${endTime}`),
-        new Date(`${date}T${time}`)
-      );
-    }
-    const endDateTime = addMinutes(new Date(dateTimeStr), eventDuration);
-
-    const formattedDate = format(new Date(dateTimeStr), 'dd.MM.yyyy');
-    const formattedStartTime = format(new Date(dateTimeStr), 'HH:mm');
-    const formattedEndTime = format(endDateTime, 'HH:mm');
-
-    const { emails } = parseContacts();
-    if (!emails.length) {
-      alert(
-        language === 'pl'
-          ? 'Brak poprawnych adresów email w polu uczestników.'
-          : 'No valid email addresses in the participants field.'
-      );
+  function addAttachment() {
+    const v = attachmentInput.trim();
+    if (!/^https?:\/\/[^\s]+\.[^\s]+/i.test(v)) {
+      setAttachmentError(true);
       return;
     }
-
-    const subject = encodeURIComponent(title);
-    const body = encodeURIComponent(
-      (language === 'pl'
-        ? 'Zapraszam na wydarzenie:\n\n'
-        : 'I invite you to the event:\n\n') +
-        `${title}\n` +
-        (language === 'pl' ? 'Data' : 'Date') + `: ${formattedDate}\n` +
-        (language === 'pl' ? 'Czas' : 'Time') + `: ${formattedStartTime} - ${formattedEndTime}\n` +
-        (location
-          ? (language === 'pl' ? `Miejsce: ` : `Location: `) + location + '\n'
-          : '') +
-        `\n${description}\n\n` +
-        (language === 'pl'
-          ? 'Dodaj do swojego kalendarza klikając w załączony plik .ics'
-          : 'Add to your calendar by clicking the attached .ics file')
-    );
-
-    const mailto = `mailto:${emails.join(',')}?subject=${subject}&body=${body}`;
-    window.location.href = mailto;
+    set('attachments', [...draft.attachments, v]);
+    setAttachmentInput('');
+    setAttachmentError(false);
   }
 
-  // Dodawanie załącznika do listy
-  function addAttachment() {
-    if (!attachmentUrl.trim()) return;
-    setAttachments((prev) => [...prev, attachmentUrl.trim()]);
-    setAttachmentUrl('');
+  function reset() {
+    if (!confirm(t('resetConfirm'))) return;
+    setDraft(emptyDraft(localTimeZone()));
+    setShowErrors(false);
   }
 
-  // --- RENDER ---
+  // --- Quick date picks --------------------------------------------------------
+
+  const today = new Date();
+  const todayIso = isoDate(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  const plus = (n: number) => {
+    const d = addDays(today.getFullYear(), today.getMonth() + 1, today.getDate(), n);
+    return isoDate(d.year, d.month, d.day);
+  };
+  const nextMonday = plus(((8 - today.getDay()) % 7) || 7);
+  const quickDates: [TKey, string][] = [
+    ['today', todayIso],
+    ['tomorrow', plus(1)],
+    ['nextMonday', nextMonday],
+  ];
+
+  const localTz = localTimeZone();
+  const showLocalTime =
+    resolved && !resolved.allDay && offsetMinutes(draft.timeZone, resolved.start) !== offsetMinutes(localTz, resolved.start);
+  const crossesMidnight =
+    resolved && !resolved.allDay && draft.endMode === 'end' && resolved.endWall.day !== resolved.startWall.day;
+  const attendeeCount = parseAttendees(draft.attendees).valid.length;
+  const canShare = typeof navigator !== 'undefined' && 'share' in navigator;
+  const recurring = isRecurring(draft.recurrence);
+
+  const themeIcon: Record<ThemePref, ReactNode> = {
+    system: <Monitor className="size-4" />,
+    light: <Sun className="size-4" />,
+    dark: <Moon className="size-4" />,
+  };
+  const nextTheme: Record<ThemePref, ThemePref> = { system: 'light', light: 'dark', dark: 'system' };
+  const themeLabel: Record<ThemePref, TKey> = { system: 'themeSystem', light: 'themeLight', dark: 'themeDark' };
+
   return (
-    <div
-      className={
-        darkMode
-          ? 'bg-black text-lime-600 min-h-screen py-12 px-4 sm:px-6 lg:px-8'
-          : 'bg-gradient-to-br from-purple-100 to-indigo-100 text-gray-800 min-h-screen py-12 px-4 sm:px-6 lg:px-8'
-      }
-    >
-      <div
-        className="max-w-md mx-auto rounded-xl shadow-lg overflow-hidden"
-        style={{ backgroundColor: darkMode ? '#333' : '#fff' }}
-      >
-        <div className="px-8 py-6">
-          <div className="flex justify-between items-center mb-4">
-            {/* Przycisk zmiany języka */}
-            <button
-              onClick={() => setLanguage(language === 'pl' ? 'en' : 'pl')}
-              className={
-                darkMode
-                  ? 'px-3 py-1 rounded bg-gray-700 text-white hover:bg-gray-600'
-                  : 'px-3 py-1 rounded bg-gray-200 text-gray-700 hover:bg-gray-300'
-              }
-            >
-              {t('switchLang')}
-            </button>
+    <div className="min-h-dvh bg-[radial-gradient(60rem_30rem_at_20%_-10%,color-mix(in_oklab,var(--accent-500)_22%,transparent),transparent),radial-gradient(40rem_24rem_at_100%_0%,color-mix(in_oklab,var(--accent-300)_14%,transparent),transparent)]">
+      <header className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 pt-6 sm:px-6">
+        <a href="/" className="flex items-center gap-2.5" aria-label={t('appName')}>
+          <span className="grid size-9 place-items-center rounded-xl bg-accent-600 text-white shadow-sm">
+            <CalendarCheck className="size-5" />
+          </span>
+          <span className="text-xl font-bold tracking-tight">{t('appName')}</span>
+        </a>
+        <div className="flex items-center gap-1.5">
+          <div className="hidden rounded-xl border border-slate-300 p-0.5 sm:inline-flex dark:border-white/15" role="group" aria-label={t('language')}>
+            {LANGUAGES.map((l) => (
+              <button
+                key={l}
+                type="button"
+                aria-pressed={language === l}
+                onClick={() => setLanguage(l)}
+                className="rounded-[10px] px-2.5 py-1 text-xs font-semibold uppercase text-slate-600 aria-pressed:bg-accent-600 aria-pressed:text-white dark:text-slate-300 dark:aria-pressed:bg-accent-500"
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setTheme(nextTheme[theme])}
+            title={`${t('theme')}: ${t(themeLabel[theme])}`}
+            aria-label={`${t('theme')}: ${t(themeLabel[theme])}`}
+          >
+            {themeIcon[theme]}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => setSettingsOpen(true)}
+            title={t('settings')}
+            aria-label={t('settings')}
+            aria-haspopup="dialog"
+          >
+            <Settings className="size-4" />
+          </button>
+        </div>
+      </header>
 
-            {/* Tryb ciemny/jasny */}
-            <button
-              onClick={() => setDarkMode(!darkMode)}
-              className={
-                darkMode
-                  ? 'px-3 py-1 rounded bg-gray-700 text-white hover:bg-gray-600'
-                  : 'px-3 py-1 rounded bg-gray-200 text-gray-700 hover:bg-gray-300'
-              }
-            >
-              {darkMode ? t('lightMode') : t('darkMode')}
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        t={t}
+        language={language}
+        setLanguage={setLanguage}
+        theme={theme}
+        setTheme={setTheme}
+        accent={accent}
+        setAccent={setAccent}
+        weekStart={weekStart}
+        setWeekStart={setWeekStart}
+      />
+
+      <main className="mx-auto max-w-6xl px-4 pt-8 pb-16 sm:px-6">
+        <div className="mb-8 max-w-2xl">
+          <h1 className="text-3xl font-bold tracking-tight text-balance sm:text-4xl">{t('tagline')}</h1>
+        </div>
+
+        {sharedBanner && (
+          <div className="mb-6 flex items-start gap-3 rounded-2xl border border-accent-200 bg-accent-50 p-4 text-sm text-accent-900 dark:border-accent-400/30 dark:bg-accent-500/10 dark:text-accent-100">
+            <Link2 className="mt-0.5 size-4 shrink-0" />
+            <p className="flex-1">{t('sharedBanner')}</p>
+            <button type="button" className="btn btn-ghost -m-1.5" onClick={() => setSharedBanner(false)} aria-label={t('dismiss')}>
+              <X className="size-4" />
             </button>
           </div>
+        )}
 
-          <h1 className="text-3xl font-bold text-center mb-8">{t('planName')}</h1>
-
-          {/* Ostrzeżenie iOS Safari */}
-          {isIOS && (
-            <div className="mb-4 p-2 bg-yellow-200 text-black rounded text-sm">
-              {language === 'pl'
-                ? 'Używasz Safari na iPhonie (iOS). Pobieranie plików ICS może wymagać otwarcia w aplikacji Kalendarz.'
-                : 'You are on iOS Safari. ICS file downloads may need to be opened in the Calendar app.'}
-            </div>
-          )}
-
-          {errors.length > 0 && (
-            <div className="mb-4 p-4 bg-red-100 text-red-700 rounded">
-              <ul className="list-disc list-inside">
-                {errors.map((err, i) => (
-                  <li key={i}>{err}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <div className="space-y-6">
-            {/* Tytuł */}
-            <div>
-              <label className="block text-sm font-medium">{t('title')}</label>
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className="mt-1 block w-full rounded-md border-gray-300 p-2"
-                placeholder={
-                  language === 'pl'
-                    ? 'Np. Spotkanie z przyjaciółmi'
-                    : 'e.g. Meeting with friends'
-                }
-              />
-            </div>
-
-            {/* Lokalizacja */}
-            <div>
-              <label className="block text-sm font-medium">{t('location')}</label>
-              <div className="mt-1 relative">
-                <MapPin className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
-                <input
-                  type="text"
-                  value={location}
-                  onChange={(e) => setLocation(e.target.value)}
-                  className="block w-full pl-10 rounded-md border-gray-300 p-2"
-                  placeholder={
-                    language === 'pl'
-                      ? 'Np. Adres / link do spotkania'
-                      : 'e.g. Address / meeting link'
-                  }
-                />
-              </div>
-            </div>
-
-            {/* Opis */}
-            <div>
-              <label className="block text-sm font-medium">{t('description')}</label>
-              <textarea
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="mt-1 block w-full rounded-md border-gray-300 p-2"
-                rows={3}
-                placeholder={
-                  language === 'pl'
-                    ? 'Dodatkowe informacje...'
-                    : 'Additional info...'
-                }
-              />
-            </div>
-
-            {/* Data + godzina */}
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-medium">{t('date')}</label>
-                <div className="mt-1 relative">
-                  <Calendar className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
+          <form className="space-y-6" onSubmit={(e) => { e.preventDefault(); downloadIcs(); }} noValidate>
+            {/* WHAT */}
+            <section className="card" aria-labelledby="s-what">
+              <h2 id="s-what" className="section-title">{t('sectionWhat')}</h2>
+              <div className="space-y-4">
+                <div>
+                  <label className="label" htmlFor="f-title">{t('title')}</label>
                   <input
-                    type="date"
-                    value={date}
-                    onChange={(e) => setDate(e.target.value)}
-                    className="block w-full pl-10 rounded-md border-gray-300 p-2"
+                    id="f-title"
+                    className="input text-base"
+                    value={draft.title}
+                    placeholder={t('titlePh')}
+                    maxLength={200}
+                    autoComplete="off"
+                    aria-invalid={!!err('title')}
+                    aria-describedby={err('title') ? 'e-title' : undefined}
+                    onChange={(e) => set('title', e.target.value)}
                   />
+                  {err('title') && <p id="e-title" className="error">{err('title')}</p>}
                 </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium">{t('startTime')}</label>
-                <div className="mt-1 relative">
-                  <Clock className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
-                  <input
-                    type="time"
-                    value={time}
-                    onChange={(e) => setTime(e.target.value)}
-                    className="block w-full pl-10 rounded-md border-gray-300 p-2"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Czas zakończenia / Duration */}
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label className="flex items-center text-sm font-medium mb-2">
-                  <input
-                    type="checkbox"
-                    checked={useEndTime}
-                    onChange={(e) => setUseEndTime(e.target.checked)}
-                    className="mr-2 rounded border-gray-300"
-                  />
-                  {t('setEndTime')}
-                </label>
-                {useEndTime ? (
+                <div>
+                  <label className="label" htmlFor="f-location">{t('location')}</label>
                   <div className="relative">
-                    <Clock className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
+                    <MapPin className="pointer-events-none absolute top-3 left-3 size-4 text-slate-400" />
                     <input
-                      type="time"
-                      value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
-                      className="block w-full pl-10 rounded-md border-gray-300 p-2"
+                      id="f-location"
+                      className="input pl-9"
+                      value={draft.location}
+                      placeholder={t('locationPh')}
+                      onChange={(e) => set('location', e.target.value)}
                     />
                   </div>
-                ) : (
-                  <select
-                    value={duration}
-                    onChange={(e) => setDuration(e.target.value)}
-                    className="mt-1 block w-full rounded-md border-gray-300 p-2"
-                  >
-                    <option value="15">15 {language === 'pl' ? 'minut' : 'minutes'}</option>
-                    <option value="30">30 {language === 'pl' ? 'minut' : 'minutes'}</option>
-                    <option value="45">45 {language === 'pl' ? 'minut' : 'minutes'}</option>
-                    <option value="60">{language === 'pl' ? '1 godzina' : '1 hour'}</option>
-                    <option value="90">{language === 'pl' ? '1.5 godziny' : '1.5 hours'}</option>
-                    <option value="120">{language === 'pl' ? '2 godziny' : '2 hours'}</option>
-                    <option value="180">{language === 'pl' ? '3 godziny' : '3 hours'}</option>
-                    <option value="240">{language === 'pl' ? '4 godziny' : '4 hours'}</option>
-                    <option value="300">{language === 'pl' ? '5 godzin' : '5 hours'}</option>
-                    <option value="360">{language === 'pl' ? '6 godzin' : '6 hours'}</option>
-                    <option value="420">{language === 'pl' ? '7 godzin' : '7 hours'}</option>
-                    <option value="480">{language === 'pl' ? '8 godzin' : '8 hours'}</option>
-                  </select>
-                )}
-              </div>
-
-              {/* Powtarzanie proste */}
-              <div>
-                <label className="block text-sm font-medium">{t('simpleRepeat')}</label>
-                <div className="mt-1 relative">
-                  <Repeat className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
-                  <select
-                    value={recurrence}
-                    onChange={(e) =>
-                      setRecurrence(e.target.value as typeof recurrence)
-                    }
-                    className="block w-full pl-10 rounded-md border-gray-300 p-2"
-                  >
-                    <option value="none">{t('none')}</option>
-                    <option value="daily">{t('daily')}</option>
-                    <option value="weekly">{t('weekly')}</option>
-                    <option value="monthly">{t('monthly')}</option>
-                    <option value="yearly">{t('yearly')}</option>
-                    <option value="weekend">{t('weekend')}</option>
-                    <option value="workdays">{t('workdays')}</option>
-                  </select>
+                </div>
+                <div>
+                  <label className="label" htmlFor="f-description">{t('description')}</label>
+                  <textarea
+                    id="f-description"
+                    className="input field-sizing-content min-h-24"
+                    value={draft.description}
+                    placeholder={t('descriptionPh')}
+                    onChange={(e) => set('description', e.target.value)}
+                  />
                 </div>
               </div>
-            </div>
+            </section>
 
-            {/* Strefa czasowa */}
-            <div>
-              <label className="block text-sm font-medium">{t('timeZone')}</label>
-              <select
-  value={timeZone}
-  onChange={(e) => setTimeZone(e.target.value)}
-  className="mt-1 block w-full rounded-md border-gray-300 p-2"
->
-  {timezones.map(({ value, label }) => (
-    <option key={value} value={value}>
-      {label}
-    </option>
-  ))}
-</select>
-              <p className="text-sm mt-1">
-                {t('timeDiff')}: <strong>{diffDisplay}</strong>
-              </p>
-            </div>
-
-            {/* Kontakty */}
-            <div>
-              <label className="block text-sm font-medium">{t('contacts')}</label>
-              <div className="mt-1 relative">
-                <Users className="absolute left-2 top-2.5 h-5 w-5 text-gray-400" />
-                <input
-                  type="text"
-                  value={contacts}
-                  onChange={(e) => setContacts(e.target.value)}
-                  className="block w-full pl-10 rounded-md border-gray-300 p-2"
-                  placeholder={
-                    language === 'pl'
-                      ? 'Np. "Jan jan@example.com, anna@example.com"'
-                      : 'e.g. "John john@example.com, anna@example.com"'
-                  }
-                />
-              </div>
-            </div>
-
-            {/* Sekcja zaawansowana */}
-            <div className="border-t pt-4 mt-4">
-              <label className="inline-flex items-center mb-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={isAdvanced}
-                  onChange={(e) => setIsAdvanced(e.target.checked)}
-                  className="mr-2 rounded border-gray-300"
-                />
-                {t('advanced')}
-              </label>
-
-              {isAdvanced && (
-                <div className="space-y-4 pl-2">
-                  {/* Publiczne/prywatne */}
+            {/* WHEN */}
+            <section className="card @container" aria-labelledby="s-when">
+              <h2 id="s-when" className="section-title">{t('sectionWhen')}</h2>
+              <div className="grid gap-6 @xl:grid-cols-[minmax(0,1fr)_250px]">
+                <div className="space-y-4">
                   <div>
-                    <label className="block text-sm font-medium">
-                      {t('meetingClassLabel')}
-                    </label>
-                    <div className="mt-1 flex gap-4">
-                      <label className="inline-flex items-center">
-                        <input
-                          type="radio"
-                          name="meetingClass"
-                          value="public"
-                          checked={meetingClass === 'public'}
-                          onChange={() => setMeetingClass('public')}
-                          className="mr-2"
-                        />
-                        {t('public')}
-                      </label>
-                      <label className="inline-flex items-center">
-                        <input
-                          type="radio"
-                          name="meetingClass"
-                          value="private"
-                          checked={meetingClass === 'private'}
-                          onChange={() => setMeetingClass('private')}
-                          className="mr-2"
-                        />
-                        {t('private')}
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* RRULE tekstowy */}
-                  <div>
-                    <label className="block text-sm font-medium">{t('advancedRule')}</label>
+                    <label className="label" htmlFor="f-date">{t('date')}</label>
                     <input
-                      type="text"
-                      value={advancedRRule}
-                      onChange={(e) => setAdvancedRRule(e.target.value)}
-                      className="mt-1 block w-full rounded-md border-gray-300 p-2"
-                      placeholder={
-                        language === 'pl'
-                          ? 'Np. "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"'
-                          : 'e.g. "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE"'
-                      }
+                      id="f-date"
+                      type="date"
+                      className="input"
+                      value={draft.date}
+                      aria-invalid={!!err('date')}
+                      onChange={(e) => set('date', e.target.value)}
                     />
-                  </div>
-
-                  {/* Graficzna RRULE */}
-                  <RruleGraphic
-                    language={language}
-                    setAdvancedRRule={setAdvancedRRule}
-                  />
-
-                  {/* Powiadomienie (w ICS) */}
-                  <div>
-                    <label className="block text-sm font-medium">{t('reminder')}</label>
-                    <input
-                      type="number"
-                      value={notificationTime}
-                      onChange={(e) => setNotificationTime(e.target.value)}
-                      className="mt-1 block w-full rounded-md border-gray-300 p-2"
-                      min="1"
-                    />
-                  </div>
-
-                  {/* Godziny pracy */}
-                  <div className="flex space-x-2 items-center">
-                    <div>
-                      <label className="block text-sm font-medium">{t('workHoursStart')}</label>
-                      <input
-                        type="time"
-                        value={workStart}
-                        onChange={(e) => setWorkStart(e.target.value)}
-                        className="block w-full rounded-md border-gray-300 p-2"
-                      />
+                    <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label={t('quickPicks')}>
+                      {quickDates.map(([k, v]) => (
+                        <button key={k} type="button" className="chip" aria-pressed={draft.date === v} onClick={() => set('date', v)}>
+                          {t(k)}
+                        </button>
+                      ))}
                     </div>
-                    <div>
-                      <label className="block text-sm font-medium">{t('workHoursEnd')}</label>
-                      <input
-                        type="time"
-                        value={workEnd}
-                        onChange={(e) => setWorkEnd(e.target.value)}
-                        className="block w-full rounded-md border-gray-300 p-2"
-                      />
-                    </div>
+                    {err('date') && <p className="error">{err('date')}</p>}
                   </div>
-                  <label className="inline-flex items-center cursor-pointer mt-2">
-                    <input
-                      type="checkbox"
-                      checked={ignoreWorkHours}
-                      onChange={(e) => setIgnoreWorkHours(e.target.checked)}
-                      className="mr-2 rounded border-gray-300"
-                    />
-                    {t('ignoreWorkHours')}
+
+                  <label className="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium">
+                    <input type="checkbox" className="size-4 accent-accent-600" checked={draft.allDay} onChange={(e) => set('allDay', e.target.checked)} />
+                    {t('allDay')}
                   </label>
 
-                  {/* Alternatywna nazwa pliku ICS */}
-                  <div>
-                    <label className="inline-flex items-center mb-1 cursor-pointer">
+                  {draft.allDay ? (
+                    <div>
+                      <label className="label" htmlFor="f-lastday">{t('lastDay')}</label>
                       <input
-                        type="checkbox"
-                        checked={alternativeFileName}
-                        onChange={(e) => setAlternativeFileName(e.target.checked)}
-                        className="mr-2 rounded border-gray-300"
+                        id="f-lastday"
+                        type="date"
+                        className="input"
+                        min={draft.date || undefined}
+                        value={draft.endDate}
+                        onChange={(e) => set('endDate', e.target.value)}
                       />
-                      {language === 'pl'
-                        ? 'Alternatywne nazwy plików (np. meeting20250117-1300.ics)'
-                        : 'Alternative file name (e.g. meeting20250117-1300.ics)'}
-                    </label>
-                    <p className="text-sm text-gray-500">
-                      {language === 'pl'
-                        ? 'Po zaznaczeniu plik ICS będzie nazwany np. meeting20250117-1300.ics'
-                        : 'If checked, ICS will be named e.g. meeting20250117-1300.ics'}
-                    </p>
-                  </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="label" htmlFor="f-time">{t('startTime')}</label>
+                          <div className="relative">
+                            <Clock className="pointer-events-none absolute top-3 left-3 size-4 text-slate-400" />
+                            <input
+                              id="f-time"
+                              type="time"
+                              className="input pl-9"
+                              value={draft.time}
+                              aria-invalid={!!err('time')}
+                              onChange={(e) => set('time', e.target.value)}
+                            />
+                          </div>
+                          {err('time') && <p className="error">{err('time')}</p>}
+                        </div>
+                        <div>
+                          <span className="label">{draft.endMode === 'end' ? t('endTime') : t('duration')}</span>
+                          {draft.endMode === 'end' ? (
+                            <input
+                              id="f-end"
+                              type="time"
+                              className="input"
+                              aria-label={t('endTime')}
+                              value={draft.endTime}
+                              aria-invalid={!!err('end')}
+                              onChange={(e) => set('endTime', e.target.value)}
+                            />
+                          ) : (
+                            <select
+                              id="f-end"
+                              className="input"
+                              aria-label={t('duration')}
+                              value={draft.duration}
+                              onChange={(e) => set('duration', Number(e.target.value))}
+                            >
+                              {DURATIONS.map((m) => (
+                                <option key={m} value={m}>
+                                  {m < 60 ? `${m} min` : `${m / 60} h`}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                          {err('end') && <p className="error">{err('end')}</p>}
+                          {crossesMidnight && <p className="hint">{t('nextDayHint')}</p>}
+                          <button
+                            type="button"
+                            className="mt-1.5 text-xs font-medium text-accent-600 hover:underline dark:text-accent-300"
+                            onClick={() => set('endMode', draft.endMode === 'end' ? 'duration' : 'end')}
+                          >
+                            {draft.endMode === 'end' ? t('byDuration') : t('byEnd')}
+                          </button>
+                        </div>
+                      </div>
 
-                  {/* Import CSV */}
-                  <div className="mt-4">
-                    <label className="block text-sm font-medium">
-                      {t('importCsvLabel')}
-                    </label>
-                    <p className="text-sm text-gray-500 mb-2">{t('importCsvInfo')}</p>
-                    <input
-                      type="file"
-                      accept=".csv"
-                      onChange={handleImportCSV}
-                      className="block w-full text-sm text-gray-700
-                        file:mr-4 file:py-2 file:px-4
-                        file:rounded file:border-0
-                        file:text-sm file:font-semibold
-                        file:bg-gray-100 file:text-gray-700
-                        hover:file:bg-gray-200"
-                    />
-                  </div>
+                      <div>
+                        <label className="label" htmlFor="f-tz">{t('timeZone')}</label>
+                        <div className="relative">
+                          <Globe2 className="pointer-events-none absolute top-3 left-3 size-4 text-slate-400" />
+                          <select id="f-tz" className="input pl-9" value={draft.timeZone} onChange={(e) => set('timeZone', e.target.value)}>
+                            {zones.map((z) => (
+                              <option key={z.value} value={z.value}>{z.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                        {showLocalTime && resolved && !resolved.allDay && (
+                          <p className="hint">
+                            {t('yourTime', {
+                              tz: localTz.replace(/_/g, ' '),
+                              time: new Intl.DateTimeFormat(locale, { weekday: 'short', hour: '2-digit', minute: '2-digit', timeZone: localTz }).format(resolved.start),
+                            })}
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  )}
 
-                  {/* Załącznik */}
-                  <div className="mt-4">
-                    <label className="block text-sm font-medium mb-1">
-                      {t('attachLabel')}
-                    </label>
-                    <p className="text-sm text-gray-500 mb-2">{t('attachmentInfo')}</p>
-                    <input
-                      type="text"
-                      value={attachmentUrl}
-                      onChange={(e) => setAttachmentUrl(e.target.value)}
-                      placeholder={t('attachPlaceholder')}
-                      className="block w-full mb-2 rounded-md border-gray-300 p-2"
-                    />
-                    <button
-                      onClick={addAttachment}
-                      className="px-3 py-1 bg-green-600 text-white rounded"
-                    >
-                      {t('addAttachment')}
-                    </button>
-                    <ul className="mt-2 list-disc list-inside text-sm">
-                      {attachments.map((att, index) => (
-                        <li key={index}>{att}</li>
-                      ))}
-                    </ul>
+                  <RecurrenceEditor
+                    t={t}
+                    value={draft.recurrence}
+                    onChange={(r) => set('recurrence', r)}
+                    weekdayLabels={weekdayLabels}
+                    showRaw={draft.recurrence.preset === 'custom' || !!draft.recurrence.raw}
+                  />
+                </div>
+
+                <div className="w-full max-w-sm self-start rounded-xl bg-slate-50 p-3 dark:bg-white/[0.03]">
+                  <MiniCalendar language={language} t={t} weekStartsOn={weekStart}value={draft.date} marked={marked} onSelect={(d) => set('date', d)} />
+                </div>
+              </div>
+            </section>
+
+            {/* WHO */}
+            <section className="card" aria-labelledby="s-who">
+              <h2 id="s-who" className="section-title">{t('sectionWho')}</h2>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label className="text-sm font-medium text-slate-700 dark:text-slate-300" htmlFor="f-attendees">{t('attendees')}</label>
+                <button type="button" className="btn btn-ghost text-xs" onClick={() => fileRef.current?.click()}>
+                  <Upload className="size-3.5" /> {t('importCsv')}
+                </button>
+                <input ref={fileRef} type="file" accept=".csv,.txt,text/csv,text/plain" className="hidden" onChange={importCsv} />
+              </div>
+              <div className="relative">
+                <Users className="pointer-events-none absolute top-3 left-3 size-4 text-slate-400" />
+                <textarea
+                  id="f-attendees"
+                  className="input field-sizing-content min-h-12 pl-9"
+                  value={draft.attendees}
+                  placeholder={t('attendeesPh')}
+                  aria-invalid={!!err('attendees')}
+                  onChange={(e) => set('attendees', e.target.value)}
+                />
+              </div>
+              {err('attendees') ? (
+                <p className="error">{err('attendees')}</p>
+              ) : (
+                <p className="hint">
+                  {t('attendeesHint')} {attendeeCount > 0 && t('attendeeCount', { n: attendeeCount })}
+                </p>
+              )}
+            </section>
+
+            {/* MORE */}
+            <details className="card group" aria-labelledby="s-more">
+              <summary id="s-more" className="section-title mb-0 cursor-pointer list-none group-open:mb-4">
+                <span className="inline-flex items-center gap-2">
+                  {t('sectionMore')}
+                  <span className="transition group-open:rotate-90">â€º</span>
+                </span>
+              </summary>
+              <div className="grid gap-5 sm:grid-cols-2">
+                <div>
+                  <label className="label" htmlFor="f-reminder">{t('reminder')}</label>
+                  <select
+                    id="f-reminder"
+                    className="input"
+                    value={draft.reminder ?? 'none'}
+                    onChange={(e) => set('reminder', e.target.value === 'none' ? null : Number(e.target.value))}
+                  >
+                    {REMINDERS.map((m) => (
+                      <option key={String(m)} value={m ?? 'none'}>
+                        {m === null
+                          ? t('reminderNone')
+                          : m === 0
+                            ? t('reminderAt')
+                            : m === 1440
+                              ? t('dayBefore')
+                              : m >= 60
+                                ? t('hoursBefore', { n: m / 60 })
+                                : t('minutesBefore', { n: m })}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <span className="label">{t('privacy')}</span>
+                  <div className="inline-flex rounded-xl border border-slate-300 p-0.5 dark:border-white/15" role="group" aria-label={t('privacy')}>
+                    {(['public', 'private'] as const).map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        aria-pressed={draft.privacy === p}
+                        onClick={() => set('privacy', p)}
+                        className="rounded-[10px] px-3 py-1.5 text-sm font-medium text-slate-600 aria-pressed:bg-accent-600 aria-pressed:text-white dark:text-slate-300 dark:aria-pressed:bg-accent-500"
+                      >
+                        {t(p)}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              )}
-            </div>
+                <div className="sm:col-span-2">
+                  <label className="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium">
+                    <input
+                      type="checkbox"
+                      className="size-4 accent-accent-600"
+                      checked={workHours.enabled}
+                      onChange={(e) => setWorkHours({ ...workHours, enabled: e.target.checked })}
+                    />
+                    {t('workHours')}
+                  </label>
+                  {workHours.enabled && (
+                    <div className="mt-2 flex items-center gap-2 text-sm">
+                      {t('from')}
+                      <input type="time" className="input w-auto py-1.5" aria-label={t('from')} value={workHours.start} onChange={(e) => setWorkHours({ ...workHours, start: e.target.value })} />
+                      {t('to')}
+                      <input type="time" className="input w-auto py-1.5" aria-label={t('to')} value={workHours.end} onChange={(e) => setWorkHours({ ...workHours, end: e.target.value })} />
+                    </div>
+                  )}
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="label" htmlFor={`${uid}-att`}>{t('attachments')}</label>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <Paperclip className="pointer-events-none absolute top-3 left-3 size-4 text-slate-400" />
+                      <input
+                        id={`${uid}-att`}
+                        type="url"
+                        inputMode="url"
+                        className="input pl-9"
+                        placeholder={t('attachmentPh')}
+                        value={attachmentInput}
+                        aria-invalid={attachmentError}
+                        onChange={(e) => { setAttachmentInput(e.target.value); setAttachmentError(false); }}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addAttachment(); } }}
+                      />
+                    </div>
+                    <button type="button" className="btn btn-secondary" onClick={addAttachment}>{t('add')}</button>
+                  </div>
+                  {attachmentError && <p className="error">{t('invalidUrl')}</p>}
+                  {draft.attachments.length > 0 && (
+                    <ul className="mt-2 space-y-1 text-sm">
+                      {draft.attachments.map((a, i) => (
+                        <li key={a + i} className="flex items-center gap-2 rounded-lg bg-slate-50 px-3 py-1.5 dark:bg-white/5">
+                          <span className="flex-1 truncate">{a}</span>
+                          <button
+                            type="button"
+                            className="text-slate-400 hover:text-rose-600"
+                            aria-label={`${t('remove')}: ${a}`}
+                            onClick={() => set('attachments', draft.attachments.filter((_, j) => j !== i))}
+                          >
+                            <X className="size-4" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </details>
+          </form>
 
-            {/* Przyciski akcji */}
-            <div className="grid grid-cols-3 gap-4 mt-6">
-              <button
-                onClick={handleGenerateICS}
-                className="flex items-center justify-center px-4 py-2 
-                  border border-transparent rounded-md shadow-sm text-sm font-medium 
-                  text-white bg-indigo-600 hover:bg-indigo-700"
-              >
-                <Download className="h-5 w-5 mr-2" />
-                {t('downloadICS')}
+          {/* PREVIEW + ACTIONS */}
+          <aside className="space-y-4 lg:sticky lg:top-6">
+            <section className="card overflow-hidden p-0 sm:p-0" aria-labelledby="s-preview">
+              <div className="bg-gradient-to-br from-accent-600 to-accent-400 px-5 py-4 text-white">
+                <h2 id="s-preview" className="text-xs font-semibold tracking-widest uppercase opacity-80">{t('preview')}</h2>
+                <p className="mt-1 text-lg font-semibold break-words">{draft.title.trim() || t('untitled')}</p>
+              </div>
+              <div className="space-y-3 px-5 py-4 text-sm">
+                {resolved ? (
+                  <>
+                    <p className="flex gap-2.5">
+                      <CalendarDays className="mt-0.5 size-4 shrink-0 text-accent-500" />
+                      <span>{whenText(resolved)}</span>
+                    </p>
+                    {draft.location.trim() && (
+                      <p className="flex gap-2.5">
+                        <MapPin className="mt-0.5 size-4 shrink-0 text-accent-500" />
+                        <span className="break-all">{draft.location.trim()}</span>
+                      </p>
+                    )}
+                    {recurring && (
+                      <div className="flex gap-2.5">
+                        <Repeat className="mt-0.5 size-4 shrink-0 text-accent-500" />
+                        {occ ? (
+                          <div>
+                            <p className="font-medium">{t('nextDates')}</p>
+                            <ul className="mt-1 text-slate-600 dark:text-slate-400">
+                              {occ.map((d) => (
+                                <li key={`${d.year}-${d.month}-${d.day}`}>
+                                  {new Intl.DateTimeFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(
+                                    new Date(Date.UTC(d.year, d.month - 1, d.day))
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ) : (
+                          <p>{t('customRuleNoPreview')}</p>
+                        )}
+                      </div>
+                    )}
+                    {attendeeCount > 0 && (
+                      <p className="flex gap-2.5">
+                        <Users className="mt-0.5 size-4 shrink-0 text-accent-500" />
+                        <span>{t('attendeeCount', { n: attendeeCount })}</span>
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p className="text-slate-500 dark:text-slate-400">{t('fillToPreview')}</p>
+                )}
+                {validation.warnings.length > 0 && (
+                  <ul className="space-y-1 rounded-xl bg-amber-50 p-3 text-amber-900 dark:bg-amber-400/10 dark:text-amber-200" aria-live="polite">
+                    {validation.warnings.map((w) => (
+                      <li key={w} className="flex gap-2">
+                        <AlertTriangle className="mt-0.5 size-4 shrink-0" /> {t(w)}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </section>
+
+            <section className="card space-y-4" aria-labelledby="s-add">
+              <h2 id="s-add" className="section-title mb-0">{t('addTo')}</h2>
+              <button type="button" className="btn btn-primary w-full py-3 text-base" onClick={downloadIcs}>
+                <Download className="size-5" /> {t('apple')}
               </button>
+              <div className="grid grid-cols-3 gap-2">
+                <button type="button" className="btn btn-secondary px-2" onClick={() => { const r = guard(); if (r) open(googleCalendarUrl(draft, r)); }}>
+                  <CalendarPlus className="size-4" /> {t('google')}
+                </button>
+                <button type="button" className="btn btn-secondary px-2" onClick={() => { const r = guard(); if (r) open(outlookUrl(draft, r, 'live')); }}>
+                  {t('outlook')}
+                </button>
+                <button type="button" className="btn btn-secondary px-2" onClick={() => { const r = guard(); if (r) open(outlookUrl(draft, r, 'office')); }}>
+                  {t('office')}
+                </button>
+              </div>
+              {recurring && <p className="hint mt-0">{t('outlookNoRepeat')}</p>}
 
-              <button
-                onClick={handleAddToGoogle}
-                className="flex items-center justify-center px-4 py-2 
-                  border border-transparent rounded-md shadow-sm text-sm font-medium 
-                  text-white bg-red-600 hover:bg-red-700"
-              >
-                <Mail className="h-5 w-5 mr-2" />
-                {t('google')}
+              <h2 className="section-title mt-2 mb-0">{t('shareTitle')}</h2>
+              <div className={`grid gap-2 ${canShare ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                <button type="button" className="btn btn-secondary px-2" onClick={copyLink}>
+                  <Copy className="size-4" /> {t('copyLink')}
+                </button>
+                <button type="button" className="btn btn-secondary px-2" onClick={emailInvite}>
+                  <Mail className="size-4" /> {t('email')}
+                </button>
+                {canShare && (
+                  <button type="button" className="btn btn-secondary px-2" onClick={systemShare}>
+                    <Share2 className="size-4" /> {t('shareSystem')}
+                  </button>
+                )}
+              </div>
+              <button type="button" className="btn btn-ghost w-full text-xs" onClick={reset}>
+                <RotateCcw className="size-3.5" /> {t('reset')}
               </button>
-
-              <button
-                onClick={handleShareViaEmail}
-                className="flex items-center justify-center px-4 py-2 
-                  border border-transparent rounded-md shadow-sm text-sm font-medium 
-                  text-white bg-green-600 hover:bg-green-700"
-              >
-                <Share2 className="h-5 w-5 mr-2" />
-                {t('send')}
-              </button>
-            </div>
-          </div>
-
-          {/* Kalendarz + aktualny czas */}
-          <SingleMonthCalendar language={language} />
-
-          <div className="text-center mt-6">
-            <p className="text-lg font-semibold">
-              {t('currentTime')}: {format(currentTime, 'HH:mm')}
-            </p>
-            <p className="text-sm">
-              {t('todaysDate')}: {format(currentTime, 'dd.MM.yyyy')}
-            </p>
-          </div>
+            </section>
+          </aside>
         </div>
-      </div>
+      </main>
 
-      {/* Baner dot. cookies – nie zostawiamy ciasteczek, ale informujemy użytkownika */}
-      <CookieBanner language={language} />
+      <footer className="mx-auto max-w-6xl px-4 pb-10 text-center text-xs text-slate-500 sm:px-6 dark:text-slate-400">
+        {t('footerPrivacy')}
+      </footer>
+
+      <div className="pointer-events-none fixed inset-x-0 bottom-4 z-50 flex flex-col items-center gap-2 px-4" aria-live="polite" role="status">
+        {toasts.map((x) => (
+          <div
+            key={x.id}
+            className={`pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium shadow-lg ${
+              x.tone === 'ok' ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'bg-rose-600 text-white'
+            }`}
+          >
+            {x.tone === 'ok' ? <Check className="size-4" /> : <AlertTriangle className="size-4" />}
+            {x.text}
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
-
